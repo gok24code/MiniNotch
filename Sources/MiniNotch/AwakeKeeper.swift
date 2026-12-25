@@ -24,16 +24,31 @@ struct ActivityItem: Identifiable {
     let reasons: [ActivityReason]
 }
 
-/// Always Awake: holds an idle-sleep assertion while apps are doing real work
-/// (downloads, builds, anything that asks the system not to sleep) and turns
-/// itself off as soon as nothing is left.
+/// Always Awake: holds an idle-sleep assertion in Smart mode (until active work ends),
+/// for a fixed timer (15m / 1h), or indefinitely.
 ///
 /// Nothing runs while the mode is off, so the app keeps its zero idle cost.
 @MainActor
 @Observable
 final class AwakeKeeper {
+    enum DurationMode: Equatable, Sendable {
+        case smart
+        case minutes(Int)
+        case indefinite
+
+        var shortTitle: String {
+            switch self {
+            case .smart: "Smart"
+            case .minutes(let m): m >= 60 ? "\(m / 60)h" : "\(m)m"
+            case .indefinite: "∞"
+            }
+        }
+    }
+
+    static let durationOptions: [DurationMode] = [.smart, .minutes(15), .minutes(60), .indefinite]
+
     /// Sampling needs a baseline, and `nettop` takes ~5 s per sample. Until this much time
-    /// has passed an empty list does not end the mode.
+    /// has passed an empty list does not end Smart mode.
     private static let warmUp: Duration = .seconds(12)
     private static let localInterval: Duration = .seconds(2.5)
 
@@ -41,11 +56,15 @@ final class AwakeKeeper {
     private(set) var activeTasks: [ActivityItem] = []
     /// Whether the Mac is also kept running with the lid closed.
     private(set) var isLidSleepBlocked = false
+    private(set) var durationMode: DurationMode = .smart
+    private(set) var remainingSeconds: Int?
     @ObservationIgnored var onChange: (() -> Void)?
 
     @ObservationIgnored private var assertionID = IOPMAssertionID(kIOPMNullAssertionID)
     @ObservationIgnored private var localTask: Task<Void, Never>?
     @ObservationIgnored private var networkTask: Task<Void, Never>?
+    @ObservationIgnored private var countdownTask: Task<Void, Never>?
+    @ObservationIgnored private var sessionEndDate: Date?
     @ObservationIgnored private var localHits: [pid_t: Set<ActivityReason>] = [:]
     @ObservationIgnored private var networkHits: [pid_t: Set<ActivityReason>] = [:]
     @ObservationIgnored private var startedAt = ContinuousClock.now
@@ -58,27 +77,59 @@ final class AwakeKeeper {
 
     /// Releases everything the mode holds; called when the app quits.
     func shutdown() {
+        stopCountdown()
+        stopSampling()
+        releaseAssertion()
         lidGuard.disableAndWait()
     }
 
-    func setEnabled(_ on: Bool) {
+    var formattedRemaining: String? {
+        guard let remainingSeconds else { return nil }
+        let clamped = max(remainingSeconds, 0)
+        let hours = clamped / 3600
+        let minutes = (clamped % 3600) / 60
+        let seconds = clamped % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%02d:%02d", minutes, seconds)
+    }
+
+    var wingLabel: String? {
+        guard isEnabled else { return nil }
+        if let formattedRemaining { return formattedRemaining }
+        return isLidSleepBlocked ? "Lid" : "Awake"
+    }
+
+    func setEnabled(_ on: Bool, duration: DurationMode? = nil) {
+        if on, let duration, isEnabled {
+            setDuration(duration)
+            return
+        }
         guard on != isEnabled else { return }
         if on {
             guard acquireAssertion() else { return }
+            durationMode = duration ?? durationMode
             isEnabled = true
             startedAt = .now
             sampler = ActivitySampler()
             startSampling()
+            configureCountdown(for: durationMode)
             lidGuard.enable { [weak self] active in
                 Task { @MainActor in
                     guard let self else { return }
-                    self.isLidSleepBlocked = active && self.isEnabled
+                    let next = active && self.isEnabled
+                    if self.isLidSleepBlocked != next {
+                        self.isLidSleepBlocked = next
+                        self.onChange?()
+                    }
                 }
             }
         } else {
             lidGuard.disable()
             isLidSleepBlocked = false
             isEnabled = false
+            stopCountdown()
             stopSampling()
             releaseAssertion()
             activeTasks = []
@@ -86,8 +137,53 @@ final class AwakeKeeper {
         onChange?()
     }
 
+    func setDuration(_ mode: DurationMode) {
+        durationMode = mode
+        if !isEnabled {
+            setEnabled(true, duration: mode)
+            return
+        }
+        configureCountdown(for: mode)
+        onChange?()
+    }
+
     func toggle() {
         setEnabled(!isEnabled)
+    }
+
+    // MARK: - Countdown
+
+    private func configureCountdown(for mode: DurationMode) {
+        stopCountdown()
+        guard case .minutes(let mins) = mode else { return }
+
+        let total = max(mins, 1) * 60
+        let end = Date().addingTimeInterval(TimeInterval(total))
+        sessionEndDate = end
+        remainingSeconds = total
+        countdownTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, self.isEnabled else { return }
+                guard let endDate = self.sessionEndDate else { return }
+                let left = max(0, Int(ceil(endDate.timeIntervalSinceNow)))
+                if left != self.remainingSeconds {
+                    self.remainingSeconds = left
+                    self.onChange?()
+                }
+                if left <= 0 {
+                    self.setEnabled(false)
+                    return
+                }
+            }
+        }
+    }
+
+    private func stopCountdown() {
+        countdownTask?.cancel()
+        countdownTask = nil
+        sessionEndDate = nil
+        remainingSeconds = nil
     }
 
     // MARK: - Sampling
@@ -122,7 +218,7 @@ final class AwakeKeeper {
         networkHits = [:]
     }
 
-    /// Merges both sample sets, groups helper processes under their app, and ends the mode when idle.
+    /// Merges both sample sets, groups helper processes under their app, and ends Smart mode when idle.
     private func refresh() {
         guard isEnabled else { return }
 
@@ -155,7 +251,7 @@ final class AwakeKeeper {
             onChange?()
         }
 
-        if items.isEmpty, ContinuousClock.now - startedAt >= Self.warmUp {
+        if durationMode == .smart, items.isEmpty, ContinuousClock.now - startedAt >= Self.warmUp {
             setEnabled(false)
         }
     }

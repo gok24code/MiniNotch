@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// AirDrop target. Highlights while a file drag is over the notch.
+/// Compact AirDrop mini-tab drop target. Highlights while a file drag is over it.
 struct DropZoneView: View {
     let isTargeted: Bool
 
@@ -13,33 +13,31 @@ struct DropZoneView: View {
     }()
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
 
         Group {
             if let icon = Self.airDropIcon {
                 Image(nsImage: icon)
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 28, height: 28)
+                    .frame(width: 16, height: 16)
             } else {
                 Image(systemName: "dot.radiowaves.left.and.right")
-                    .font(.system(size: 18, weight: .medium))
+                    .font(.system(size: 12, weight: .semibold))
             }
         }
         .scaleEffect(isTargeted ? 1.15 : 1)
         .accessibilityLabel("Drop files to AirDrop")
-        .foregroundStyle(isTargeted ? Color.accentColor : .white.opacity(0.7))
-        .frame(width: 56)
-        .frame(maxHeight: .infinity)
-        .background(shape.fill(Color.accentColor.opacity(isTargeted ? 0.22 : 0)))
+        .foregroundStyle(isTargeted ? Color.accentColor : .white.opacity(0.85))
+        .frame(width: NotchGeometry.miniTabWidth, height: NotchGeometry.miniTabHeight)
+        .background(shape.fill(isTargeted ? Color.accentColor.opacity(0.28) : .white.opacity(0.1)))
         .overlay(
             shape.strokeBorder(
-                isTargeted ? Color.accentColor : .white.opacity(0.25),
-                style: StrokeStyle(lineWidth: isTargeted ? 2 : 1, dash: isTargeted ? [] : [5, 4])
+                isTargeted ? Color.accentColor : .clear,
+                lineWidth: 1.5
             )
         )
-        .scaleEffect(isTargeted ? 1.02 : 1)
-        // One-shot spring per state change; nothing animates while idle.
         .animation(.spring(response: 0.25, dampingFraction: 0.7), value: isTargeted)
+        .help("Drop files here to AirDrop")
     }
 }

@@ -1,22 +1,31 @@
-import CoreGraphics
 import Observation
+import SwiftUI
 
 /// UI state shared between the window controller and the SwiftUI views.
 @MainActor
 @Observable
 final class NotchViewModel {
+    enum ActiveDrawer: Equatable {
+        case shelf, clipboard, media, timer, calendar, awake, menu, notes, devices, system
+    }
+
     var isExpanded = false
     var isDropTargeted = false
-    /// Width added on each side of the collapsed shape for the charging toast or capture dots.
+    var isAirDropTargeted = false
+    var isShelfTargeted = false
+    /// Width added on each side of the collapsed shape for toasts, active timer, meeting, Awake, or capture dots.
     var wingWidth: CGFloat = 0
     var isShowingChargeToast = false
+    var colorToastHex: String?
+    var colorToastColor: Color?
+    var trackToastTitle: String?
+    var trackToastIsSpotify = false
     /// Created on first use so AVFoundation stays idle until the mirror is opened.
     var mirror: CameraMirror?
     var isMirroring = false
-    /// Whether the expanded panel is tall enough to show the Always Awake task list.
-    var isShowingAwakeList = false
-    /// Height added below the expanded content for the task list; follows the number of apps.
-    var awakeListHeight: CGFloat = 0
+    /// Currently open drawer below the compact mini-tab strip.
+    var activeDrawer: ActiveDrawer?
+    var drawerHeight: CGFloat = 0
 
     var style: NotchGeometry.Style = .notch
     var collapsedSize: CGSize = .zero
